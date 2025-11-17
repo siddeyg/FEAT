@@ -1,0 +1,176 @@
+--- a/app.py
++++ b/app.py
+@@ -41,7 +41,8 @@ stylesheet = [
+     {'selector': 'core', 'style': {'background-color': '#F8F9F9', 'font-family': 'Helvetica'}}
+ ]
+
+-global df, csv_filename
++# Initialize global variables
++df = pd.DataFrame()
++csv_filename = ""
+
+ def create_info_card(title, icon_class, body_id):
+@@ -63,7 +64,11 @@ def toggle_collapse(*values):
+ @app.callback(Output("download-csv", "data"), Input("btn-download-csv", "n_clicks"), prevent_initial_call=True)
+ def generate_csv(n_clicks):
+-    if n_clicks and 'df' in globals() and not df.empty:
++    if not n_clicks:
++        return None
++    if df is None or df.empty:
++        print("Warning: No data available to download")
++        return None
++    try:
+         return dcc.send_data_frame(df.to_csv, filename=csv_filename)
++    except Exception as e:
++        print(f"Error generating CSV download: {e}")
++        return None
+
+
+@@ -91,6 +96,27 @@ def generate_csv(n_clicks):
+ )
+ def update_charts(n_clicks, query, language, num_results, graph_checkbox):
+     global df, csv_filename
++
++    # Input validation
+     if n_clicks < 1 or not query:
+-        empty_fig = px.scatter(title="Waiting for data...")
+-        # Return empty_fig for each graph and suitable placeholders for text outputs
+-        return empty_fig, empty_fig, empty_fig, empty_fig, "N/A", "0 Results", "0 Unique Sources", "0 Unique Tags"
++        return _empty_response()
++
++    # Validate query
++    query = query.strip() if query else ""
++    if len(query) < 2:
++        return _error_response("Query must be at least 2 characters")
++    if len(query) > 500:
++        return _error_response("Query must be less than 500 characters")
++
++    # Validate num_results
++    if num_results is not None:
++        try:
++            num_results = int(num_results)
++            if num_results < 1 or num_results > 10000:
++                return _error_response("Number of results must be between 1 and 10,000")
++        except (ValueError, TypeError):
++            num_results = 100
++    else:
++        num_results = 100
+
+     df = pd.DataFrame()
+@@ -109,10 +135,9 @@ def update_charts(n_clicks, query, language, num_results, graph_checkbox):
+         error_fig = px.scatter(title="Error fetching data")
+         return error_fig, error_fig, error_fig, error_fig, query, "Error", "Error", "Error"
+
+-    df['Tags'] = df['Tags'].apply(lambda x: ast.literal_eval(x) if isinstance(x, str) else x)
++    # Parse tags once from CSV string format to list format
++    df['Tags'] = df['Tags'].apply(lambda x: ast.literal_eval(x) if isinstance(x, str) and x.startswith('[') else [])
+     tags_df = df.explode('Tags')
+
+-    def normalize_text(text):
+-        text = text.rstrip('.')
+-        text = text.lower()
+-        return text
++    # Normalize text helper
++    normalize_text = lambda text: text.rstrip('.').lower()
+
+     df['Verdict'] = df['Verdict'].apply(normalize_text) \
+@@ -210,10 +235,10 @@ def update_charts(n_clicks, query, language, num_results, graph_checkbox):
+     unique_sources_display = f"{df['Source Name'].nunique()} Unique Sources"
+
+-    df['Tags'] = df['Tags'].apply(lambda x: ast.literal_eval(x) if isinstance(x, str) and x.startswith('[') else x)
+     unique_tags_display = f"{df.explode('Tags')['Tags'].nunique()} Unique Tags"
+
+-    if 'Tags' in df.columns:
+-        df['Tags'] = df['Tags'].apply(
+-            lambda tags_list: ', '.join(tags_list) if isinstance(tags_list, list) else tags_list)
++    # Create display dataframe with stringified tags for DataTable
++    df_display = df.copy()
++    df_display['Tags'] = df_display['Tags'].apply(
++        lambda tags_list: ', '.join(tags_list) if isinstance(tags_list, list) else ''
++    )
+
+-    columns = [{"name": col, "id": col} for col in df.columns]
++    columns = [{"name": col, "id": col} for col in df_display.columns]
+
+-    data = df.to_dict('records')
++    data = df_display.to_dict('records')
+
+     if 'ON' in graph_checkbox:
+-        def process_tags(tags):
+-            if isinstance(tags, str):
+-                return [tag.strip() for tag in tags.split(',')]
+-            elif isinstance(tags, list):
+-                return tags
+-            return []
+-
+-        df['Tags'] = df['Tags'].apply(process_tags)
+-
++        # Use df with list-format tags directly
+         nodes = [{'data': {'id': src, 'label': src}, 'classes': 'source'} for src in df['Source Name'].unique()]
+-        nodes += [{'data': {'id': tag, 'label': tag}, 'classes': 'tag'} for tag in
+-                  set().union(*(df['Tags'].dropna()))]  # Assumes 'Tags' are lists
++        all_tags = set()
++        for tags in df['Tags'].dropna():
++            if isinstance(tags, list):
++                all_tags.update(tags)
++        nodes += [{'data': {'id': tag, 'label': tag}, 'classes': 'tag'} for tag in all_tags]
+
+         added_edges = set()
+-
+         edges = []
+         for _, row in df.iterrows():
+             src = row['Source Name']
+             tags = row['Tags'] if isinstance(row['Tags'], list) else []
+             for tag in tags:
+-                # Create a unique identifier for each potential edge
+                 edge_identifier = (src, tag)
+-                # Check if this edge has already been added
+                 if edge_identifier not in added_edges:
+-                    edges.append({
+-                        'data': {'source': src, 'target': tag}
+-                    })
+-                    # Mark this edge as added
++                    edges.append({'data': {'source': src, 'target': tag}})
+                     added_edges.add(edge_identifier)
+
+@@ -257,9 +282,22 @@ def update_charts(n_clicks, query, language, num_results, graph_checkbox):
+     else:
+         network_elements = []
+
+-    try:
++    # Improved CSV cleanup
++    if csv_filename:
++        try:
+-        os.remove(csv_filename)
+-    except Exception as e:
+-        print(f"Could not remove CSV file: {e}")
++            if os.path.exists(csv_filename):
++                os.remove(csv_filename)
++        except PermissionError:
++            print(f"Permission denied when deleting {csv_filename}")
++        except OSError as e:
++            print(f"OS error deleting {csv_filename}: {e}")
++        except Exception as e:
++            print(f"Unexpected error deleting {csv_filename}: {e}")
+
+-    return verdict_fig, tags_fig, timeline_fig, sources_fig, search_query_display, num_results_display, unique_sources_display, unique_tags_display, columns, data, network_elements,
++    # Fixed: removed trailing comma
++    return verdict_fig, tags_fig, timeline_fig, sources_fig, search_query_display, num_results_display, unique_sources_display, unique_tags_display, columns, data, network_elements
++
++
++def _empty_response():
++    """Return empty figures and placeholders."""
++    empty_fig = px.scatter(title="Waiting for data...")
++    return (empty_fig, empty_fig, empty_fig, empty_fig,
++            "N/A", "0 Results", "0 Unique Sources", "0 Unique Tags",
++            [], [], [])
++
++
++def _error_response(message):
++    """Return error figures with message."""
++    error_fig = px.scatter(title=f"Error: {message}")
++    return (error_fig, error_fig, error_fig, error_fig,
++            message, "Error", "Error", "Error",
++            [], [], [])
+
+
